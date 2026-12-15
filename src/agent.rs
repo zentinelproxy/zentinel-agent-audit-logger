@@ -496,7 +496,7 @@ impl AuditLoggerAgent {
         times.insert(correlation_id.to_string(), Instant::now());
     }
 
-    /// Get request duration in milliseconds.
+    /// Get request duration in milliseconds, and remove the start time.
     pub async fn get_request_duration(&self, correlation_id: &str) -> Option<u64> {
         let mut times = self.request_times.lock().await;
         times
@@ -522,15 +522,11 @@ impl Agent for AuditLoggerAgent {
         // Extract request data using SDK accessor methods
         let method = request.method();
         let path = request.path();
-        let headers = request.headers();
 
-        // Record start time for duration calculation
-        let correlation_id = get_header_value(headers, "x-correlation-id")
-            .or_else(|| get_header_value(headers, "x-request-id"))
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("{}", uuid::Uuid::new_v4()));
-
-        self.record_request_start(&correlation_id).await;
+        // Record start time for duration calculation, under the id Zentinel
+        // gives this one request. The request's own headers can't be the key:
+        // a client may send the same value on two requests, and may send none.
+        self.record_request_start(request.correlation_id()).await;
 
         // For request-only logging (no response yet)
         debug!(
@@ -551,13 +547,8 @@ impl Agent for AuditLoggerAgent {
         let headers = request.headers();
         let body = request.body();
 
-        // Get correlation ID
-        let correlation_id = get_header_value(headers, "x-correlation-id")
-            .or_else(|| get_header_value(headers, "x-request-id"))
-            .unwrap_or_default();
-
-        // Get duration
-        let duration_ms = self.get_request_duration(correlation_id).await;
+        // Get duration, and release the start time even if the request is not logged
+        let duration_ms = self.get_request_duration(request.correlation_id()).await;
 
         // Check if we should log this request
         if !self.should_log(method, path, headers, Some(response.status_code())) {
@@ -600,6 +591,15 @@ impl Agent for AuditLoggerAgent {
         );
 
         Decision::allow()
+    }
+
+    async fn on_request_complete(&self, request: &Request, _status: u16, _duration_ms: u64) {
+        // A request whose response never reached this agent still has its
+        // start time. A request that was answered already has none to remove.
+        self.request_times
+            .lock()
+            .await
+            .remove(request.correlation_id());
     }
 }
 
@@ -805,14 +805,24 @@ mod tests {
     }
 
     fn sdk_request(client_ip: &str, headers: &[(&str, &str)]) -> Request {
+        sdk_request_with_id("test", client_ip, headers)
+    }
+
+    /// A request whose request-headers event carries `correlation_id`, the id
+    /// Zentinel sends the agent for that one request.
+    fn sdk_request_with_id(
+        correlation_id: &str,
+        client_ip: &str,
+        headers: &[(&str, &str)],
+    ) -> Request {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for (k, v) in headers {
             map.entry(k.to_string()).or_default().push(v.to_string());
         }
         let event = zentinel_agent_protocol::RequestHeadersEvent {
             metadata: zentinel_agent_protocol::RequestMetadata {
-                correlation_id: "test".to_string(),
-                request_id: "test".to_string(),
+                correlation_id: correlation_id.to_string(),
+                request_id: correlation_id.to_string(),
                 client_ip: client_ip.to_string(),
                 client_port: 40000,
                 server_name: None,
@@ -891,6 +901,150 @@ mod tests {
     async fn test_client_ip_unknown_without_usable_address() {
         let ip = logged_client_ip(&[], "", &[("X-Forwarded-For", "203.0.113.5")]).await;
         assert_eq!(ip.as_deref(), Some("unknown"));
+    }
+
+    fn sdk_response() -> Response {
+        Response::from_headers_event(&zentinel_agent_protocol::ResponseHeadersEvent {
+            correlation_id: "test".to_string(),
+            status: 200,
+            headers: HashMap::new(),
+        })
+    }
+
+    /// An agent that writes its records to the file at `path`.
+    async fn agent_logging_to(path: &std::path::Path) -> AuditLoggerAgent {
+        AuditLoggerAgent::new(AuditLoggerConfig {
+            outputs: vec![crate::config::OutputConfig::File {
+                path: path.to_path_buf(),
+                max_size: None,
+                max_files: None,
+            }],
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// The records the agent has written to the file at `path`, in order.
+    async fn written_records(
+        agent: &AuditLoggerAgent,
+        path: &std::path::Path,
+    ) -> Vec<serde_json::Value> {
+        agent.output.flush().await.unwrap();
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    async fn tracked_request_ids(agent: &AuditLoggerAgent) -> Vec<String> {
+        let mut ids: Vec<String> = agent.request_times.lock().await.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn test_requests_sharing_a_correlation_header_get_their_own_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.log");
+        let agent = agent_logging_to(&path).await;
+        let headers = [("x-correlation-id", "client-chosen-id")];
+        let first = sdk_request_with_id("req-a", "203.0.113.5", &headers);
+        let second = sdk_request_with_id("req-b", "203.0.113.6", &headers);
+
+        agent.on_request(&first).await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        agent.on_request(&second).await;
+        agent.on_response(&first, &sdk_response()).await;
+        agent.on_response(&second, &sdk_response()).await;
+
+        let records = written_records(&agent, &path).await;
+        assert_eq!(records.len(), 2);
+        // The first request has been running for at least the sleep.
+        assert!(
+            records[0]["duration_ms"].as_u64().unwrap_or(0) >= 30,
+            "first record: {}",
+            records[0]
+        );
+        assert!(
+            records[1]["duration_ms"].is_u64(),
+            "second record: {}",
+            records[1]
+        );
+        assert!(tracked_request_ids(&agent).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_request_without_correlation_headers_is_removed_at_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.log");
+        let agent = agent_logging_to(&path).await;
+        let request = sdk_request_with_id("req-a", "203.0.113.5", &[]);
+
+        agent.on_request(&request).await;
+        assert_eq!(tracked_request_ids(&agent).await, ["req-a"]);
+        agent.on_response(&request, &sdk_response()).await;
+
+        assert!(tracked_request_ids(&agent).await.is_empty());
+        let records = written_records(&agent, &path).await;
+        assert_eq!(records.len(), 1);
+        assert!(records[0]["duration_ms"].is_u64(), "record: {}", records[0]);
+    }
+
+    #[tokio::test]
+    async fn test_filtered_response_still_removes_the_start_time() {
+        let mut config = AuditLoggerConfig::default();
+        config.filters.push(crate::config::FilterConfig {
+            name: "exclude-all".to_string(),
+            condition: crate::config::FilterCondition::All,
+            action: FilterAction::Exclude,
+        });
+        let agent = AuditLoggerAgent::new(config).await;
+        let request = sdk_request_with_id("req-a", "203.0.113.5", &[]);
+
+        agent.on_request(&request).await;
+        agent.on_response(&request, &sdk_response()).await;
+
+        assert!(tracked_request_ids(&agent).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_request_without_response_is_removed_at_complete() {
+        let agent = AuditLoggerAgent::new(AuditLoggerConfig::default()).await;
+        let request = sdk_request_with_id("req-a", "203.0.113.5", &[]);
+
+        agent.on_request(&request).await;
+        assert_eq!(tracked_request_ids(&agent).await, ["req-a"]);
+        Agent::on_request_complete(&agent, &request, 502, 12).await;
+
+        assert!(tracked_request_ids(&agent).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_complete_after_response_leaves_other_requests_alone() {
+        let agent = AuditLoggerAgent::new(AuditLoggerConfig::default()).await;
+        let first = sdk_request_with_id("req-a", "203.0.113.5", &[]);
+        let second = sdk_request_with_id("req-b", "203.0.113.6", &[]);
+
+        agent.on_request(&first).await;
+        agent.on_request(&second).await;
+        agent.on_response(&first, &sdk_response()).await;
+        assert_eq!(tracked_request_ids(&agent).await, ["req-b"]);
+        Agent::on_request_complete(&agent, &first, 200, 5).await;
+
+        assert_eq!(tracked_request_ids(&agent).await, ["req-b"]);
+    }
+
+    #[tokio::test]
+    async fn test_complete_for_an_unknown_request_changes_nothing() {
+        let agent = AuditLoggerAgent::new(AuditLoggerConfig::default()).await;
+        let tracked = sdk_request_with_id("req-a", "203.0.113.5", &[]);
+        let unknown = sdk_request_with_id("req-unknown", "203.0.113.6", &[]);
+
+        agent.on_request(&tracked).await;
+        Agent::on_request_complete(&agent, &unknown, 200, 5).await;
+
+        assert_eq!(tracked_request_ids(&agent).await, ["req-a"]);
     }
 
     #[tokio::test]
