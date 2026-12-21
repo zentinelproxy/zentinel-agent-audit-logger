@@ -206,12 +206,16 @@ Full reference: <https://registry.zentinelproxy.io/audit-logger/>
 
 ## How it works
 
-- On `request_headers` the agent notes the start time, keyed by the request's
-  `x-correlation-id` or `x-request-id` header; on `response_headers` it applies
-  sampling and filters, builds the record and writes it to every output. An
-  output that fails is logged and skipped; the others still receive the record.
-- `duration_ms` is only filled when the request carries one of those two
-  headers. Client IP is the connection address Zentinel reports
+- On `request_headers` the agent notes the start time, keyed by the id Zentinel
+  gives that request (not by a request header, which a client can repeat or
+  leave out); on `response_headers` it applies sampling and filters, builds the
+  record and writes it to every output. An output that fails is logged and
+  skipped; the others still receive the record. The start time is dropped when
+  the response arrives, or when the request completes if no response did
+  (Zentinel 26.11_3 and later send a request-complete event to each agent that
+  took part in the request).
+- `duration_ms` is filled for every request whose response reaches the agent.
+  Client IP is the connection address Zentinel reports
   (`unknown` if it has none); `X-Forwarded-For` / `X-Real-IP` are only read
   when that address is in `trusted_proxies`, taking the right-most hop that is
   not a trusted proxy. Route,
