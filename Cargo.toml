@@ -1,6 +1,6 @@
 [package]
 name = "zentinel-agent-audit-logger"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 authors = ["Raskell <hello@raskell.io>"]
 description = "Structured audit logging agent for Zentinel proxy - compliance-focused logging with PII redaction"
