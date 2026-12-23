@@ -1,8 +1,8 @@
 <p align="center">
   <a href="https://zentinelproxy.io">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-agent-audit-logger-banner-on-dark.svg">
-      <img alt="Zentinel Audit logger agent" src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-agent-audit-logger-banner-on-light.svg" height="64">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-agent-audit-logger-dark.webp">
+      <img alt="Zentinel Audit logger agent: One audit record per request." src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-agent-audit-logger-light.webp">
     </picture>
   </a>
 </p>
